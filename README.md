@@ -1,6 +1,10 @@
-# 灵提醒 · LingMinder 0.4.1
+# 灵提醒 · LingMinder 0.4.2
 
 原生 macOS 个人版，功能基准为本机 DeskMinder 2.0.9。界面默认简体中文，通用设置可切换 English。应用使用独立 Bundle ID `local.ling99.LingMinder`，没有导入 DeskMinder 的数据。
+
+## 0.4.2 体积与内存优化实验
+
+应用包使用原生多分辨率图标，源码包保留原始图稿，构建脚本用 macOS 系统工具生成运行资源。后台只缓存活动计时，历史窗口打开时读取记录，CLI 分页直接查询 SQLite。现有数据库和设置可直接使用，应用包仍支持 Apple silicon 上的 macOS 14 及以上版本。实测数据及验收范围见 [VERIFICATION.md](VERIFICATION.md)。
 
 ## 0.4.1 跨桌面置顶与启动入口
 
@@ -61,7 +65,7 @@ lingminder cancel ID
 
 ## 构建与测试
 
-需要 Apple silicon Mac 与 Command Line Tools，脚本固定使用 `/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk`。
+需要 Apple silicon Mac 与 Command Line Tools，脚本固定使用 `/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk`。在本机终端构建时，`iconutil` 和 `afconvert` 需要访问 macOS 的图标和音频转换服务。
 
 ```sh
 ./Scripts/build.sh

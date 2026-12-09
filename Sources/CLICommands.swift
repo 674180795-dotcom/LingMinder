@@ -3,7 +3,7 @@ import Foundation
 extension CLICommand {
     func run(on model: AppModel) throws -> CLIResponse {
         func item(_ id: UUID) throws -> ReminderItem {
-            guard let item = model.core.items.first(where: { $0.id == id }) else {
+            guard let item = try model.core.item(id) else {
                 throw CLIFailure(.notFound, "No reminder or task has this ID.")
             }
             return item
@@ -18,19 +18,10 @@ extension CLICommand {
             guard (1...200).contains(limit), offset >= 0 else {
                 throw CLIFailure(.invalidArguments, "Invalid list limit or offset.")
             }
-            let matching = model.core.items.filter { item in
-                (kind == nil || kind == item.kind) &&
-                (scope == .all || (scope == .active ? item.isActive : !item.isActive))
-            }.sorted { a, b in
-                let keyA = scope == .active ? a.deadline : a.createdAt
-                let keyB = scope == .active ? b.deadline : b.createdAt
-                if keyA == keyB { return a.id.uuidString < b.id.uuidString }
-                return scope == .active ? keyA < keyB : keyA > keyB
-            }
-            let start = min(offset, matching.count)
-            let end = start + min(limit, matching.count - start)
-            return CLIResponse(items: matching[start..<end].map(CLIItem.init),
-                               nextOffset: end < matching.count ? end : nil)
+            let matching = try model.core.repository.page(active: scope == .all ? nil : scope == .active,
+                                                          kind: kind, limit: limit + 1, offset: offset)
+            return CLIResponse(items: matching.prefix(limit).map(CLIItem.init),
+                               nextOffset: matching.count > limit ? offset + limit : nil)
         case .get(let id):
             return CLIResponse(item: CLIItem(try item(id)))
         case .extend(let id, let minutes):

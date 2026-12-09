@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
 
-final class AudioController {
+final class AudioController: NSObject, AVAudioPlayerDelegate {
     private let bundle: Bundle
     init(bundle: Bundle = .main) { self.bundle = bundle }
     private var background: AVAudioPlayer?
@@ -42,7 +42,19 @@ final class AudioController {
         }
         effects.removeAll { !$0.isPlaying }
         guard effects.count < 8, let player = player(name) else { return }
-        player.play(); effects.append(player)
+        player.delegate = self
+        if player.play() { effects.append(player) }
+    }
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        releaseEffect(player)
+    }
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        releaseEffect(player)
+    }
+    private func releaseEffect(_ player: AVAudioPlayer) {
+        DispatchQueue.main.async { [weak self, weak player] in
+            self?.effects.removeAll { $0 === player }
+        }
     }
     func stopAll() { stopBackground(); effects.forEach { $0.stop() }; effects.removeAll() }
 }

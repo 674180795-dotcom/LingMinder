@@ -106,7 +106,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             return
         }
-        if let url = Bundle.main.url(forResource:"IconArtwork",withExtension:"png"), let image = NSImage(contentsOf:url) { NSApp.applicationIconImage = image }
         panel = WidgetPanel(contentRect:NSRect(x:0,y:0,width:100,height:118),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         panel.canvas = canvas
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false; panel.level = WidgetPanel.overlayLevel
@@ -133,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             if pulling { self.pullAnchor = self.panel.logicalFrame.minX }
         }
-        let activeLayout = model.$items.map { $0.contains(where: \.isActive) }.removeDuplicates().dropFirst().sink { [weak self] _ in
+        let activeLayout = model.$active.map { !$0.isEmpty }.removeDuplicates().dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { self?.position() }
         }
         subscriptions.append(activeLayout)
@@ -208,9 +207,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         visibility()
     }
     func windowWillClose(_ notification: Notification) {
-        if let window = notification.object as? NSWindow, window === windows["settings"] {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === windows["settings"] {
             model.settingsOpen = false
             model.refresh(); lastVisibility = .distantPast; visibility()
+        } else if window === windows["history"] {
+            model.closeHistory()
+            window.contentViewController = nil
         }
     }
     func fullscreen() -> Bool {
@@ -288,7 +291,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         button.alphaValue = model.preferences.config.animateTray && Int(Date().timeIntervalSince1970)%2 == 0 && !model.active.isEmpty ? 0.65 : 1
     }
     func show<V:View>(_ key: String, title: String, view: V) {
-        if let window = windows[key] { NSApp.activate(ignoringOtherApps:true); window.makeKeyAndOrderFront(nil); return }
+        if let window = windows[key] {
+            if window.contentViewController == nil {
+                let frame = window.frame
+                window.contentViewController = NSHostingController(rootView:view)
+                window.setFrame(frame,display:false)
+            }
+            NSApp.activate(ignoringOtherApps:true); window.makeKeyAndOrderFront(nil); return
+        }
         let host = NSHostingController(rootView:view)
         let window = NSWindow(contentViewController:host); window.title = title
         window.styleMask = [.titled,.closable,.miniaturizable]; window.isReleasedWhenClosed = false; window.delegate = self; window.center(); windows[key] = window
@@ -299,7 +309,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastVisibility = .distantPast; visibility()
         show("settings",title:model.text("灵提醒设置", "LingMinder Settings"),view:SettingsView(model:model,prefs:model.preferences,onboarding:{ self.openOnboarding() }))
     }
-    @objc func openHistory() { show("history",title:model.text("历史", "History"),view:HistoryView(model:model)) }
+    @objc func openHistory() {
+        model.openHistory()
+        show("history",title:model.text("历史", "History"),
+             view:HistoryView(model:model,history:model.history,preferences:model.preferences))
+    }
     @objc func openOnboarding() { windows["onboarding"]?.close(); windows["onboarding"] = nil; show("onboarding",title:model.text("使用引导", "Onboarding"),view:OnboardingView(model:model,prefs:model.preferences,finish:{ self.windows["onboarding"]?.close(); self.reveal() })) }
     @objc func newReminder() { reveal(); model.draftOpen = true }
     @objc func cancelLast() { model.cancelLast() }
@@ -320,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func showNext() {
         guard currentAlert == nil, !alerts.isEmpty else { return }
         let (item,preview) = alerts.removeFirst()
-        guard preview || model.core.items.contains(where:{$0.id == item.id && $0.isActive && $0.revision == item.revision}) else { showNext(); return }
+        guard preview || model.active.contains(where:{$0.id == item.id && $0.revision == item.revision}) else { showNext(); return }
         currentAlert = item.id; tooltip.hide(); panel.orderOut(nil); alertClock = AlertClock()
         for screen in NSScreen.screens {
             let window = FloatingPanel(contentRect:screen.frame,styleMask:[.borderless],backing:.buffered,defer:false)

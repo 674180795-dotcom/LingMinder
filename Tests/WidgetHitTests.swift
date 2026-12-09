@@ -188,6 +188,26 @@ final class HitFixture: NSObject, NSApplicationDelegate {
         check("application reopen reveals the idle plus", delegate.panel.isVisible && interaction?.entryVisible == true, true)
         delegate.model.widgetRevealUntil = .distantPast
         delegate.model.preferences.config.alwaysVisible = true
+        do {
+            let historyItem = try delegate.model.createItem(kind: .task, title: "Archived QA", text: "99")
+            _ = try delegate.model.finishItem(historyItem.id, cancelled: false)
+            check("closed history does not retain finished items", delegate.model.history.items.isEmpty, true)
+            delegate.openHistory()
+            let history = delegate.model.history
+            check("history window reads finished items", history.items.contains { $0.id == historyItem.id }, true)
+            history.query = "Archived QA"
+            let window = delegate.windows["history"]!
+            window.close()
+            check("closing history drops its controller and items",
+                  window.contentViewController == nil && history.items.isEmpty, true)
+            delegate.openHistory()
+            check("reopening history restores search and reads saved rows",
+                  history.query == "Archived QA" && history.items.contains { $0.id == historyItem.id }, true)
+            window.close()
+            delegate.model.delete(historyItem.id)
+        } catch {
+            check("history fixture actions succeeded", false, true)
+        }
         if let hostPath = ProcessInfo.processInfo.environment["LINGMINDER_SPACE_HOST"] {
             let marker = root.appendingPathComponent("fullscreen-ready")
             let configuration = NSWorkspace.OpenConfiguration()

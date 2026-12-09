@@ -66,6 +66,7 @@ struct TimeInput {
 final class ItemRepository {
     private var database: OpaquePointer?
     let url: URL
+    private(set) var revision = 0
     init(url: URL) throws {
         self.url = url
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -73,7 +74,13 @@ final class ItemRepository {
             throw CoreError.database("无法打开数据库")
         }
         sqlite3_busy_timeout(database, 3000)
-        try execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+        try execute("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=FULL;
+            PRAGMA cache_size=-512;
+            PRAGMA wal_autocheckpoint=128;
+            PRAGMA journal_size_limit=524288;
+            """)
         try execute("CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, payload BLOB NOT NULL); PRAGMA user_version=1;")
     }
     deinit { sqlite3_close(database) }
@@ -91,20 +98,63 @@ final class ItemRepository {
         }
         return result
     }
-    func all() throws -> [ReminderItem] {
-        let query = try statement("SELECT payload FROM items ORDER BY rowid DESC")
+    private func read(_ sql: String, bind: (OpaquePointer) -> Void = { _ in },
+                      visit: (ReminderItem) -> Void) throws {
+        let query = try statement(sql)
         defer { sqlite3_finalize(query) }
-        var items: [ReminderItem] = []
+        bind(query)
+        let decoder = JSONDecoder()
         var step = sqlite3_step(query)
         while step == SQLITE_ROW {
             if let bytes = sqlite3_column_blob(query, 0) {
                 let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(query, 0)))
                 // Corruption is reported, never silently replaced with an empty database.
-                items.append(try JSONDecoder().decode(ReminderItem.self, from: data))
+                visit(try decoder.decode(ReminderItem.self, from: data))
             }
             step = sqlite3_step(query)
         }
         guard step == SQLITE_DONE else { throw CoreError.database(String(cString: sqlite3_errmsg(database))) }
+    }
+    func all() throws -> [ReminderItem] {
+        var items: [ReminderItem] = []
+        try read("SELECT payload FROM items ORDER BY rowid DESC") { items.append($0) }
+        return items
+    }
+    func activeItems() throws -> [ReminderItem] {
+        var items: [ReminderItem] = []
+        // Validate old databases as before, but retain only the rows needed by the clock.
+        try read("SELECT payload FROM items ORDER BY rowid DESC") { if $0.isActive { items.append($0) } }
+        return items
+    }
+    func item(_ id: UUID) throws -> ReminderItem? {
+        var item: ReminderItem?
+        try read("SELECT payload FROM items WHERE id=?", bind: {
+            sqlite3_bind_text($0, 1, id.uuidString, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }) { item = $0 }
+        return item
+    }
+    func page(active: Bool?, kind: ItemKind?, limit: Int, offset: Int) throws -> [ReminderItem] {
+        let activePredicate = "json_extract(CAST(payload AS TEXT),'$.state') IN ('running','due')"
+        let statePredicate: String
+        switch active {
+        case true?: statePredicate = activePredicate
+        case false?: statePredicate = "NOT (\(activePredicate))"
+        case nil: statePredicate = "1"
+        }
+        let sort = active == true ? "json_extract(CAST(payload AS TEXT),'$.deadline') ASC" : "json_extract(CAST(payload AS TEXT),'$.createdAt') DESC"
+        let sql = """
+            SELECT payload FROM items WHERE (\(statePredicate))
+            AND (?1 IS NULL OR json_extract(CAST(payload AS TEXT),'$.kind') = ?1)
+            ORDER BY \(sort), id ASC LIMIT ?2 OFFSET ?3
+            """
+        var items: [ReminderItem] = []
+        try read(sql, bind: { query in
+            if let kind {
+                sqlite3_bind_text(query, 1, kind.rawValue, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            sqlite3_bind_int64(query, 2, Int64(limit))
+            sqlite3_bind_int64(query, 3, Int64(offset))
+        }) { items.append($0) }
         return items
     }
     func save(_ item: ReminderItem) throws {
@@ -115,42 +165,52 @@ final class ItemRepository {
         let data = try JSONEncoder().encode(item)
         _ = data.withUnsafeBytes { sqlite3_bind_blob(query, 2, $0.baseAddress, Int32(data.count), transient) }
         guard sqlite3_step(query) == SQLITE_DONE else { throw CoreError.database(String(cString: sqlite3_errmsg(database))) }
+        revision &+= 1
     }
     func delete(_ id: UUID) throws {
         let query = try statement("DELETE FROM items WHERE id=?")
         defer { sqlite3_finalize(query) }
         sqlite3_bind_text(query, 1, id.uuidString, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         guard sqlite3_step(query) == SQLITE_DONE else { throw CoreError.database(String(cString: sqlite3_errmsg(database))) }
+        if sqlite3_changes(database) > 0 { revision &+= 1 }
     }
     func clearFinished() throws {
-        try execute("BEGIN IMMEDIATE")
-        do {
-            for item in try all() where !item.isActive { try delete(item.id) }
-            try execute("COMMIT")
-        } catch { try? execute("ROLLBACK"); throw error }
+        try execute("DELETE FROM items WHERE json_extract(CAST(payload AS TEXT),'$.state') IN ('completed','cancelled','dismissed')")
+        if sqlite3_changes(database) > 0 { revision &+= 1 }
     }
 }
 
 final class TimerCore {
     let repository: ItemRepository
-    private(set) var items: [ReminderItem]
+    private var activeItems: [ReminderItem]
     var now: () -> Date
     init(repository: ItemRepository, now: @escaping () -> Date = Date.init) throws {
-        self.repository = repository; self.now = now; self.items = try repository.all()
+        self.repository = repository; self.now = now; self.activeItems = try repository.activeItems()
     }
     var active: [ReminderItem] {
-        items.filter(\.isActive).sorted { $0.deadline == $1.deadline ? $0.createdAt < $1.createdAt : $0.deadline < $1.deadline }
+        activeItems.sorted { $0.deadline < $1.deadline }
+    }
+    func item(_ id: UUID) throws -> ReminderItem? {
+        if let cached = activeItems.first(where: { $0.id == id }) { return cached }
+        return try repository.item(id)
     }
     @discardableResult func create(kind: ItemKind, title: String, minutes: Double) throws -> ReminderItem {
         guard minutes.isFinite, minutes > 0, minutes <= 1440 else { throw CoreError.invalidMinutes }
         let date = now()
         let item = ReminderItem(id: UUID(), kind: kind, title: title.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: date, deadline: date.addingTimeInterval(minutes * 60), duration: minutes * 60)
-        try repository.save(item); items.insert(item, at: 0); return item
+        try repository.save(item); activeItems.insert(item, at: 0); return item
     }
     @discardableResult private func update(_ id: UUID, _ change: (inout ReminderItem) -> Void) throws -> ReminderItem {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { throw CoreError.missingItem }
-        var item = items[index]; change(&item)
-        try repository.save(item); items[index] = item; return item
+        guard var item = try item(id) else { throw CoreError.missingItem }
+        change(&item)
+        try repository.save(item)
+        if let index = activeItems.firstIndex(where: { $0.id == id }) {
+            if item.isActive { activeItems[index] = item }
+            else { activeItems.remove(at: index) }
+        } else if item.isActive {
+            activeItems.append(item)
+        }
+        return item
     }
     func extend(_ id: UUID, minutes: Double) throws -> ReminderItem {
         guard minutes.isFinite, (1...999).contains(minutes) else { throw CoreError.invalidMinutes }
@@ -178,14 +238,19 @@ final class TimerCore {
         _ = try update(id) { if $0.revision == revision { $0.deliveredRevision = revision; $0.presentedAt = now() } }
     }
     func dueItems() throws -> [ReminderItem] {
-        for item in active where item.state == .running && item.deadline <= now() {
-            _ = try update(item.id) { $0.state = .due }
+        let current = now()
+        let due = activeItems.filter { $0.deadline <= current }.sorted {
+            $0.deadline == $1.deadline ? $0.createdAt < $1.createdAt : $0.deadline < $1.deadline
         }
-        return active.filter { $0.deadline <= now() && $0.deliveredRevision < $0.revision }
+        var undelivered: [ReminderItem] = []
+        for var item in due {
+            if item.state == .running { item = try update(item.id) { $0.state = .due } }
+            if item.deliveredRevision < item.revision { undelivered.append(item) }
+        }
+        return undelivered
     }
-    func delete(_ id: UUID) throws { try repository.delete(id); items.removeAll { $0.id == id } }
-    func clearHistory() throws { try repository.clearFinished(); items.removeAll { !$0.isActive } }
-    func reload() throws { items = try repository.all() }
+    func delete(_ id: UUID) throws { try repository.delete(id); activeItems.removeAll { $0.id == id } }
+    func clearHistory() throws { try repository.clearFinished() }
 }
 
 struct PullValue {
