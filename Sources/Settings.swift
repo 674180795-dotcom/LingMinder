@@ -89,7 +89,7 @@ struct SettingsView: View {
     private var general: some View {
         Group {
             SettingsSection(title:model.text("浮窗与桌面","WIDGET & DESKTOP")) {
-                toggle("桌面常驻","Always on Desktop",$prefs.config.alwaysVisible)
+                toggle("所有桌面常驻","Keep on All Desktops",$prefs.config.alwaysVisible)
                 toggle("全屏时隐藏浮窗","Hide widget in fullscreen",$prefs.config.hideFullscreen)
                 Divider()
                 Picker(model.text("显示器","Display"),selection:$prefs.config.displayID) {

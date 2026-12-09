@@ -6,9 +6,22 @@ class FloatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 final class WidgetPanel: FloatingPanel {
+    static let overlayLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) - 2)
+    static let overlayBehavior: NSWindow.CollectionBehavior = [
+        .canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle
+    ]
+
     var drawingInset: CGFloat = 64
     var logicalSize = NSSize(width:100,height:118)
     var hasMouseCapture = false
+    var isDraggingWidget = false
+    weak var canvas: WidgetCanvas?
+    var placementScale: CGFloat = 1
+    var placementHasRings = false
+    func placement(on screen: NSScreen) -> WidgetPlacement {
+        WidgetPlacement(usable: screen.widgetUsableFrame, logicalSize: logicalSize,
+                        scale: placementScale, hasRings: placementHasRings)
+    }
     var logicalFrame: NSRect { NSRect(x:frame.minX+drawingInset,y:frame.minY,width:logicalSize.width,height:logicalSize.height) }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
@@ -62,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var currentAlert: UUID?
     var alertClock = AlertClock()
     var widgetMonitor: Any?
+    private var cliServer: CLIServer?
     var closeTimer: Timer?
     var subscriptions: [AnyObject] = []
     let canvas = WidgetCanvas()
@@ -69,15 +83,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var moving = false
     let tooltip = ItemTooltip()
     var pullAnchor: CGFloat?
+    private var spaceRefresh: DispatchWorkItem?
     func applicationDidFinishLaunching(_ notification: Notification) {
-        do { model = try AppModel() } catch { let alert = NSAlert(); alert.messageText = "灵提醒无法打开数据库"; alert.informativeText = error.localizedDescription; alert.runModal(); NSApp.terminate(nil); return }
-        NSApp.setActivationPolicy(.accessory)
+        let cliLaunch = ProcessInfo.processInfo.arguments.contains("--cli-launched")
+        if let bundleID = Bundle.main.bundleIdentifier {
+            do { cliServer = try CLIServer(bundleID: bundleID) }
+            catch let error as SocketError where error.code == EWOULDBLOCK { NSApp.terminate(nil); return }
+            catch { NSLog("LingMinder CLI listener unavailable: %@", String(describing: error)) }
+        }
+        do { model = try AppModel() }
+        catch {
+            if cliLaunch, let cliServer {
+                let failure = CLIFailure(.storageError, error.localizedDescription)
+                cliServer.start { _ in throw failure }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.terminate(nil) }
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "灵提醒无法打开数据库"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+                NSApp.terminate(nil)
+            }
+            return
+        }
         if let url = Bundle.main.url(forResource:"IconArtwork",withExtension:"png"), let image = NSImage(contentsOf:url) { NSApp.applicationIconImage = image }
-        panel = WidgetPanel(contentRect:NSRect(x:0,y:0,width:100,height:118),styleMask:[.borderless],backing:.buffered,defer:false)
-        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false; panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]; panel.hidesOnDeactivate = false
+        panel = WidgetPanel(contentRect:NSRect(x:0,y:0,width:100,height:118),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.canvas = canvas
+        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false; panel.level = WidgetPanel.overlayLevel
+        panel.collectionBehavior = WidgetPanel.overlayBehavior; panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = false; panel.delegate = self
-        panel.isFloatingPanel = true; panel.becomesKeyOnlyIfNeeded = false
+        panel.acceptsMouseMovedEvents = true
+        panel.isFloatingPanel = true; panel.becomesKeyOnlyIfNeeded = true
         model.acquireKeyboardFocus = { [weak self] in self?.focusWidget() }
         canvas.changed = { [weak self] in self?.resize() }
         panel.contentView = NSHostingView(rootView:ScaledWidget(model:model,preferences:model.preferences,canvas:canvas))
@@ -97,9 +133,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             if pulling { self.pullAnchor = self.panel.logicalFrame.minX }
         }
+        let activeLayout = model.$items.map { $0.contains(where: \.isActive) }.removeDuplicates().dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.position() }
+        }
+        subscriptions.append(activeLayout)
         let token = model.$now.sink { [weak self] _ in self?.updateTray(); self?.visibility() }; subscriptions.append(token)
         NotificationCenter.default.addObserver(self,selector:#selector(screensChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(screensChanged),name:NSWorkspace.activeSpaceDidChangeNotification,object:nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(activeSpaceChanged),name:NSWorkspace.activeSpaceDidChangeNotification,object:nil)
         widgetMonitor = NSEvent.addLocalMonitorForEvents(matching:[.rightMouseDown,.leftMouseDown,.leftMouseUp]) { [weak self] event in
             guard let self, event.window === self.panel else { return event }
             if event.type == .leftMouseDown {
@@ -115,37 +155,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return nil
         }
         position(); updateTray(); model.tick()
-        if !model.preferences.config.onboardingDone { openOnboarding() }
+        cliServer?.start { [weak self] command in
+            guard let model = self?.model else { throw CLIFailure(.appUnavailable, "LingMinder is closing.") }
+            return try command.run(on: model)
+        }
+        if !cliLaunch && !model.preferences.config.onboardingDone { openOnboarding() }
         if ProcessInfo.processInfo.arguments.contains("--smoke-test") { DispatchQueue.main.asyncAfter(deadline:.now()+2) { self.openSettings() } }
     }
-    func applicationWillTerminate(_ notification: Notification) { model?.audio.stopAll() }
+    func applicationWillTerminate(_ notification: Notification) { cliServer = nil; model?.audio.stopAll() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if panel != nil { reveal() }
+        return false
+    }
     func focusWidget() {
+        guard widgetShouldShow else { return }
         panel.ignoresMouseEvents = false
-        NSApp.activate(ignoringOtherApps:true)
-        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        panel.makeKey()
     }
     func resize() {
         guard panel != nil else { return }
+        guard !panel.isDraggingWidget else { return }
         if panel.isVisible { pullAnchor = panel.logicalFrame.minX }
         position()
     }
-    var screen: NSScreen {
-        NSScreen.screens.first { (($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0) == model.preferences.config.displayID } ?? NSScreen.main ?? NSScreen.screens[0]
-    }
+    var screen: NSScreen? { NSScreen.widgetScreen(for: model.preferences.config.displayID) }
     func position() {
-        guard let panel else { return }
+        guard let panel, !panel.isDraggingWidget, let screen else { return }
         moving = true; defer { moving = false }
-        let config = model.preferences.config, frame = screen.visibleFrame
+        let config = model.preferences.config
         let scale = config.scale
-        let width = canvas.width*scale, height: CGFloat = 118*scale
-        let x: CGFloat, y: CGFloat
-        if config.position == "custom" { x = pullAnchor.map { min(frame.maxX-width,max(frame.minX,$0)) } ?? (frame.minX + CGFloat(config.customX)*max(1,frame.width-width)); y = frame.minY + CGFloat(config.customY)*max(1,frame.height-height) }
-        else { x = pullAnchor.map { min(frame.maxX-width,max(frame.minX,$0)) } ?? (frame.midX-width/2); y = config.position == "top" ? frame.maxY-height+16 : frame.minY+72-height/2 }
-        panel.isMovableByWindowBackground = false
-        let logicalOrigin = WidgetCanvas.clampedOrigin(NSPoint(x:x,y:y),size:NSSize(width:width,height:height),within:frame)
-        panel.drawingInset = WidgetCanvas.margin*scale
-        panel.logicalSize = NSSize(width:width,height:height)
+        let width = canvas.width * scale, height = WidgetPlacement.canvasHeight * scale
+        panel.drawingInset = WidgetCanvas.margin * scale
+        panel.logicalSize = NSSize(width: width, height: height)
+        panel.placementScale = scale
+        panel.placementHasRings = !model.active.isEmpty
+        let placement = panel.placement(on: screen)
+        let usable = placement.usable
+        let origin: NSPoint
+        if config.position == "custom" {
+            origin = placement.restore(NSPoint(x: config.customX, y: config.customY),
+                                       legacyFrame: config.customPlacementVersion == 2 ? nil : screen.visibleFrame)
+        } else {
+            let y = config.position == "top" ? placement.originBounds.maxY - height : usable.minY + 72 - height / 2
+            origin = NSPoint(x: usable.midX - width / 2, y: y)
+        }
+        let logicalOrigin = placement.clamp(NSPoint(x: pullAnchor ?? origin.x, y: origin.y))
+        canvas.placeTimeHint(above: placement.timeHintGoesAbove(at: logicalOrigin))
         let target = NSRect(x:logicalOrigin.x-panel.drawingInset,y:logicalOrigin.y,width:(canvas.drawingWidth+WidgetCanvas.margin*2)*scale,height:height)
         panel.setFrame(target,display:true,animate:false)
         visibility()
@@ -159,27 +216,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func fullscreen() -> Bool {
         // Public on-screen window metadata: no screen recording or pixel capture.
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else { return false }
-        let target = screen.frame
+        guard let target = screen?.frame else { return false }
         let top = NSScreen.screens.first?.frame.maxY ?? target.maxY
-        let quartzTarget = CGRect(x:target.minX,y:top-target.maxY,width:target.width,height:target.height)
-        return info.contains { row in
-            guard let pid = row[kCGWindowOwnerPID as String] as? Int, pid != ProcessInfo.processInfo.processIdentifier,
-                  let layer = row[kCGWindowLayer as String] as? Int, layer == 0,
-                  let bounds = row[kCGWindowBounds as String] as? [String:CGFloat], let rect = CGRect(dictionaryRepresentation:bounds as CFDictionary) else { return false }
-            return abs(rect.width-target.width)<3 && abs(rect.height-target.height)<3 && rect.intersection(quartzTarget).width > target.width-3 && rect.intersection(quartzTarget).height > target.height-3
+        let quartzTarget = CGRect(x: target.minX, y: top-target.maxY, width: target.width, height: target.height)
+        // WindowServer returns front-to-back. Ignore windows behind the first
+        // normal foreign window, including full-sized windows on the desktop.
+        for row in info {
+            guard let pid = row[kCGWindowOwnerPID as String] as? pid_t, pid != ProcessInfo.processInfo.processIdentifier,
+                  row[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = row[kCGWindowBounds as String] as? [String: CGFloat],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { continue }
+            let overlap = rect.intersection(quartzTarget)
+            if overlap.width > 3 && overlap.height > 3 {
+                return abs(rect.width - target.width) < 3 && abs(rect.height - target.height) < 3 &&
+                    overlap.width > target.width - 3 && overlap.height > target.height - 3
+            }
+        }
+        return false
+    }
+
+    private var lastVisibility = Date.distantPast
+    private var widgetShouldShow: Bool {
+        let config = model.preferences.config
+        return currentAlert == nil &&
+            (model.settingsOpen || config.alwaysVisible || temporary || model.draftOpen || model.widgetRevealUntil > Date()) &&
+            (model.settingsOpen || !config.hideFullscreen || !fullscreen())
+    }
+    func visibility(force: Bool = false) {
+        guard panel != nil, force || Date().timeIntervalSince(lastVisibility) > 0.7 else { return }
+        lastVisibility = Date()
+        if widgetShouldShow {
+            if force || !panel.isVisible || !panel.isOnActiveSpace { panel.orderFrontRegardless() }
+        } else if panel.isVisible {
+            panel.orderOut(nil)
+            tooltip.hide()
         }
     }
-    private var lastVisibility = Date.distantPast
-    func visibility() {
-        guard panel != nil, Date().timeIntervalSince(lastVisibility)>0.7 else { return }; lastVisibility = Date()
-        let hide = !model.settingsOpen && model.preferences.config.hideFullscreen && fullscreen()
-        if currentAlert == nil && (model.settingsOpen || model.preferences.config.alwaysVisible || temporary || model.draftOpen) && !hide { panel.orderFrontRegardless() } else { panel.orderOut(nil); tooltip.hide() }
+    func reveal() {
+        model.widgetRevealUntil = Date().addingTimeInterval(4)
+        visibility(force: true)
     }
-    func reveal() { temporary = true; lastVisibility = .distantPast; visibility(); NSApp.activate(ignoringOtherApps:true); panel.makeKeyAndOrderFront(nil) }
-    @objc func screensChanged() { position(); model.tick() }
+    @objc func screensChanged() {
+        lastVisibility = .distantPast
+        position()
+        model.tick()
+    }
+    @objc func activeSpaceChanged() {
+        tooltip.hide()
+        lastVisibility = .distantPast
+        position()
+        visibility(force: true)
+        spaceRefresh?.cancel()
+        let refresh = DispatchWorkItem { [weak self] in self?.visibility(force: true) }
+        spaceRefresh = refresh
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: refresh)
+    }
     @objc func statusClicked() {
         if NSApp.currentEvent?.type == .rightMouseUp { status.menu = menu(); status.button?.performClick(nil); status.menu = nil }
-        else { if panel.isVisible && !model.preferences.config.alwaysVisible && !model.settingsOpen { temporary = false; panel.orderOut(nil) } else { reveal(); model.draftOpen.toggle() } }
+        else { if panel.isVisible && !model.preferences.config.alwaysVisible && !model.settingsOpen { temporary = false; model.widgetRevealUntil = .distantPast; visibility(force: true) } else { reveal(); model.draftOpen.toggle() } }
     }
     func menu() -> NSMenu {
         let menu = NSMenu()
@@ -214,11 +308,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menu = NSMenu()
         for (title,selector) in [(model.text("设置", "Settings"),#selector(openSettings)),(model.text("历史", "History"),#selector(openHistory))] { let item = NSMenuItem(title:title,action:selector,keyEquivalent:""); item.target = self; menu.addItem(item) }
         menu.addItem(.separator())
-        let desktop = NSMenuItem(title:model.text("桌面常驻", "Always on Desktop"),action:#selector(toggleDesktop),keyEquivalent:""); desktop.target = self; desktop.state = model.preferences.config.alwaysVisible ? .on : .off; menu.addItem(desktop)
+        let desktop = NSMenuItem(title:model.text("所有桌面常驻", "Keep on All Desktops"),action:#selector(toggleDesktop),keyEquivalent:""); desktop.target = self; desktop.state = model.preferences.config.alwaysVisible ? .on : .off; menu.addItem(desktop)
         menu.addItem(.separator()); let quitItem = NSMenuItem(title:model.text("退出", "Quit"),action:#selector(quit),keyEquivalent:"q"); quitItem.target = self; menu.addItem(quitItem)
         return menu
     }
-    @objc func toggleDesktop() { temporary = false; model.preferences.config.alwaysVisible.toggle() }
+    @objc func toggleDesktop() { temporary = false; model.widgetRevealUntil = .distantPast; model.preferences.config.alwaysVisible.toggle() }
     func enqueue(_ item: ReminderItem, preview: Bool) {
         guard currentAlert != item.id, !alerts.contains(where:{$0.0.notificationID == item.notificationID}) else { return }
         alerts.append((item,preview)); alerts.sort { $0.0.deadline < $1.0.deadline }; showNext()
@@ -231,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for screen in NSScreen.screens {
             let window = FloatingPanel(contentRect:screen.frame,styleMask:[.borderless],backing:.buffered,defer:false)
             window.title = "灵提醒 · 到期提醒"
-            window.level = .screenSaver; window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]; window.isOpaque = false; window.backgroundColor = .clear; window.isReleasedWhenClosed = false
+            window.level = .screenSaver; window.collectionBehavior = WidgetPanel.overlayBehavior; window.isOpaque = false; window.backgroundColor = .clear; window.isReleasedWhenClosed = false
             window.hidesOnDeactivate = false
             window.contentView = NSHostingView(rootView:DueView(item:item,model:model,clock:alertClock,preview:preview,dismiss:{ [weak self] in self?.closePresented(item,preview:preview) }))
             window.setFrame(screen.frame,display:true); window.orderFrontRegardless(); alertPanels.append(window)

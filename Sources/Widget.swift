@@ -30,7 +30,7 @@ struct WidgetView: View {
     
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @FocusState private var focus: Int?
-    let canvas: WidgetCanvas
+    @ObservedObject var canvas: WidgetCanvas
     init(model:AppModel,preferences:Preferences,canvas:WidgetCanvas) {
         self.model = model; self.preferences = preferences; self.canvas = canvas
         _interaction = StateObject(wrappedValue:WidgetInteraction(model:model))
@@ -44,9 +44,10 @@ struct WidgetView: View {
             entryButton
             if !model.active.isEmpty { ScrollView(.horizontal,showsIndicators:false) {
                 HStack(spacing:9) { ForEach(model.active) { item in RingItem(item:item,model:model,interaction:interaction,full:preferences.config.fullTaskText) } }
-            }.scrollClipDisabled().frame(width:activeWidth,height:44) }
+            }.scrollClipDisabled().frame(width:activeWidth,height:WidgetPlacement.ringsHeight)
+                .background(HoverAnchor(geometry:interaction.activeViewport,enter:{_ in},leave:{})) }
             if expanded { creationBar.transition(.identity) }
-        }.textFieldStyle(.plain).buttonStyle(.plain).foregroundStyle(.white).environment(\.colorScheme,.dark).padding(18).frame(height:118)
+        }.textFieldStyle(.plain).buttonStyle(.plain).foregroundStyle(.white).environment(\.colorScheme,.dark).padding(WidgetPlacement.contentPadding).frame(height:WidgetPlacement.canvasHeight)
         .shadow(color:.black.opacity(0.16),radius:6,y:3)
         .background(WidgetSurface(model:model,interaction:interaction,geometry:interaction.group,click:{_,_ in}))
         .onChange(of:model.draftOpen) { _,open in
@@ -77,10 +78,10 @@ struct WidgetView: View {
             ZStack {
                 Glass().clipShape(RoundedRectangle(cornerRadius:15)).overlay(RoundedRectangle(cornerRadius:15).stroke(MaterialPalette.edge,lineWidth:0.75)).opacity(interaction.entryVisible ? 1 : 0)
                 Image(systemName: editing || pulling ? "xmark" : "plus").font(.system(size:18,weight:.medium)).opacity(interaction.entryVisible ? (interaction.phase == .moving ? 0.35 : 1) : 0)
-                WidgetSurface(model:model,interaction:interaction,geometry:interaction.entry) { _,_ in
+                WidgetSurface(model:model,interaction:interaction,geometry:interaction.entry,radius:15) { _,_ in
                     if editing || pulling { close() } else { model.draftOpen = true }
                 }
-            }.frame(width:40,height:34).accessibilityLabel(model.text("创建提醒", "Create reminder"))
+            }.frame(width:40,height:WidgetPlacement.entryHeight).accessibilityLabel(model.text("创建提醒", "Create reminder"))
     }
     private var creationBar: some View {
                 HStack(spacing:8) {
@@ -103,7 +104,8 @@ struct WidgetView: View {
                             finishPull()
                         }).frame(width:23,height:34).help(model.text("按住向右拉伸：1–99 分钟", "Stretch: 1–99 minutes"))
                     }
-                }.padding(.horizontal,10).frame(width:barWidth,height:34)
+                }.padding(.horizontal,10).frame(width:barWidth,height:WidgetPlacement.entryHeight)
+                .background(HoverAnchor(geometry:interaction.creation,radius:17,tension:visualTension,enter:{_ in},leave:{}))
                 .transaction { $0.animation = nil }
                 .background(alignment:.leading) {
                     Glass().clipShape(StretchShape(tension:visualTension))
@@ -112,7 +114,13 @@ struct WidgetView: View {
                 }
                 .overlay(alignment:.top) { if editing { WidgetSurface(model:model,interaction:interaction,geometry:topEdge,click:{_,_ in}).frame(height:2) } }
                 .overlay(alignment:.bottom) { if editing { WidgetSurface(model:model,interaction:interaction,geometry:bottomEdge,click:{_,_ in}).frame(height:2) } }
-                .overlay(alignment:.bottom) { if pulling || focus == 0 { Text(endTime).font(.system(size:11)).padding(5).background(Glass().clipShape(Capsule())).offset(y:26) } }
+                .overlay(alignment: canvas.timeHintAbove ? .top : .bottom) {
+                    if pulling || focus == 0 {
+                        Text(endTime).font(.system(size:11)).padding(5)
+                            .background(Glass().clipShape(Capsule()))
+                            .offset(y: canvas.timeHintAbove ? -26 : 26)
+                    }
+                }
                 .onSubmit { submit() }
                 .onKeyPress(.tab) { focus = focus == 0 ? 1 : 0; return .handled }
                 .onKeyPress(.escape) { close(); return .handled }
@@ -121,10 +129,10 @@ struct WidgetView: View {
     }
     private var activeWidth: CGFloat {
         let desired = model.active.reduce(CGFloat(0)) { $0 + widgetItemWidth($1,full:preferences.config.fullTaskText) }
-        let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == preferences.config.displayID } ?? NSScreen.main
+        let screen = NSScreen.widgetScreen(for: preferences.config.displayID)
         // Reserve the maximum pull width up front so the bar's left anchor does not
         // shift when a crowded active list gives space back during the rebound.
-        return min(desired,max(0,(screen?.visibleFrame.width ?? 1200)/preferences.config.scale-(expanded ? 518+112 : 100)))
+        return min(desired,max(0,(screen?.widgetUsableFrame.width ?? 1200)/preferences.config.scale-(expanded ? 518+112 : 100)))
     }
     private var endTime: String { if let m = try? TimeInput.minutes(minutes,now:model.now) { return clockText(model.now.addingTimeInterval(m*60)) }; return model.text("1–999 分钟 / HH:mm", "1–999 min / HH:mm") }
     private func updateSize() { canvas.update(logicalWidth) }
@@ -166,6 +174,8 @@ struct RingItem: View {
     @ObservedObject var interaction: WidgetInteraction
     let full: Bool
     @State private var geometry = HoverGeometry()
+    @State private var bodyGeometry = HoverGeometry()
+    @State private var badgeGeometry = HoverGeometry()
     @State private var popover = false
     var body: some View {
         ZStack(alignment:.topTrailing) {
@@ -178,16 +188,19 @@ struct RingItem: View {
                     else { Text(String(max(1,Int(ceil(item.remaining(at:model.now)/60))))).font(.system(size:12,weight:.semibold,design:.rounded)).monospacedDigit() }
                 }.frame(width:34,height:34)
                 if full && item.kind == .task && !item.title.isEmpty { Text(item.title.replacingOccurrences(of:"\n",with:" ")).font(.system(size:13)).lineLimit(1).fixedSize() }
-            }.background(Glass().clipShape(Capsule())).padding(.top,4).padding(.trailing,4)
+            }.background(Glass().clipShape(Capsule()))
+                .background(HoverAnchor(geometry:bodyGeometry,radius:17,enter:{_ in},leave:{}))
+                .padding(.top,4).padding(.trailing,4)
             if interaction.hovered == item.id {
                 Image(systemName:"xmark").font(.system(size:8,weight:.bold)).frame(width:15,height:15).background(Color(red:0.24,green:0.45,blue:0.51),in:Circle())
+                    .background(HoverAnchor(geometry:badgeGeometry,radius:7.5,enter:{_ in},leave:{}))
             }
             WidgetSurface(model:model,interaction:interaction,geometry:geometry) { point,rect in
                 if interaction.hovered == item.id && point.x > rect.width-18 && point.y > rect.height-18 { model.finish(item.id,cancelled:true) }
                 else { popover = true; interaction.menuOpen = true; model.hoverItem?(nil,nil) }
             }
         }.frame(width:widgetItemWidth(item,full:full)-9,height:44)
-        .onAppear { interaction.rings[item.id] = geometry }
+        .onAppear { interaction.rings[item.id] = geometry; interaction.ringBodies[item.id] = bodyGeometry; interaction.badges[item.id] = badgeGeometry }
         .popover(isPresented:$popover,arrowEdge:.bottom) {
             VStack(spacing:0) {
                 ForEach([1,5,10,15,20,30],id:\.self) { m in
@@ -218,11 +231,11 @@ struct ScaledWidget: View {
     var body: some View {
         let scale = preferences.config.scale
         WidgetView(model:model,preferences:preferences,canvas:canvas)
-            .frame(width:canvas.width,height:118,alignment:.leading)
-            .frame(width:canvas.drawingWidth,height:118,alignment:.leading)
+            .frame(width:canvas.width,height:WidgetPlacement.canvasHeight,alignment:.leading)
+            .frame(width:canvas.drawingWidth,height:WidgetPlacement.canvasHeight,alignment:.leading)
             .padding(.horizontal,WidgetCanvas.margin)
             .scaleEffect(scale,anchor:.topLeading)
-            .frame(width:(canvas.drawingWidth+WidgetCanvas.margin*2)*scale,height:118*scale,alignment:.topLeading)
+            .frame(width:(canvas.drawingWidth+WidgetCanvas.margin*2)*scale,height:WidgetPlacement.canvasHeight*scale,alignment:.topLeading)
     }
 }
 

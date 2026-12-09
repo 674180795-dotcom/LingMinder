@@ -27,14 +27,23 @@ final class PullHandleView: NSView {
 }
 final class HoverGeometry {
     weak var view: HoverAnchorView?
+    var radius: CGFloat = 0
+    var tension: CGFloat = 0
     var screenRect: NSRect? { guard let view, let window = view.window else { return nil }; return window.convertToScreen(view.convert(view.bounds,to:nil)) }
+    var hitRegion: WidgetHitRegion? {
+        guard let view, let rect = screenRect, view.bounds.height > 0 else { return nil }
+        let scale = rect.height/view.bounds.height
+        return WidgetHitRegion(rect:rect,radius:radius*scale,tension:tension*scale)
+    }
 }
 struct HoverAnchor: NSViewRepresentable {
     let geometry: HoverGeometry
+    var radius: CGFloat = 0
+    var tension: CGFloat = 0
     var enter: (NSRect) -> Void
     var leave: () -> Void
     func makeNSView(context: Context) -> HoverAnchorView { let view = HoverAnchorView(); updateNSView(view,context:context); return view }
-    func updateNSView(_ view: HoverAnchorView, context: Context) { geometry.view = view; view.enter = enter; view.leave = leave }
+    func updateNSView(_ view: HoverAnchorView, context: Context) { geometry.view = view; geometry.radius = radius; geometry.tension = tension; view.enter = enter; view.leave = leave }
 }
 class HoverAnchorView: NSView {
     var enter: ((NSRect) -> Void)?
@@ -58,12 +67,18 @@ struct ItemTipView: View {
     let time: String
     let width: CGFloat
     let arrowOffset: CGFloat
+    let above: Bool
+    private var arrow: some View {
+        Frost(material: .toolTip).clipShape(TipArrow()).frame(width: 16, height: 7)
+            .rotationEffect(.degrees(above ? 180 : 0)).offset(x: arrowOffset)
+    }
     var body: some View {
         VStack(spacing:0) {
-            Frost(material:.toolTip).clipShape(TipArrow()).frame(width:16,height:7).offset(x:arrowOffset)
+            if !above { arrow }
             (Text(title).fontWeight(.semibold) + Text("  ·  " + time).foregroundColor(.secondary))
                 .font(.system(size:13)).fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.center)
                 .padding(.horizontal,12).padding(.vertical,7).background(Frost(material:.toolTip).clipShape(RoundedRectangle(cornerRadius:8)))
+            if above { arrow }
         }.frame(width:width).padding(.bottom,3).environment(\.colorScheme,.dark)
     }
 }
@@ -73,19 +88,22 @@ final class ItemTooltip {
     private var shown: UUID?
     func show(_ item: ReminderItem, anchor: NSRect, title: String) {
         hideWork?.cancel()
-        let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x:anchor.midX,y:anchor.midY)) } ?? NSScreen.main!
-        let limits = screen.visibleFrame.insetBy(dx:6,dy:4)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x:anchor.midX,y:anchor.midY)) }) ?? NSScreen.main else { return }
+        let limits = screen.widgetUsableFrame.insetBy(dx:6,dy:4)
         let time = clockText(item.deadline), text = title + "  ·  " + time
         let font = NSFont.systemFont(ofSize:13,weight:.semibold)
         let width = min(420,limits.width,max(120,ceil((text as NSString).size(withAttributes:[.font:font]).width)+24))
         let height = min(limits.height,ceil((text as NSString).boundingRect(with:NSSize(width:width-24,height:10000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:font]).height)+24)
         let x = min(limits.maxX-width,max(limits.minX,anchor.midX-width/2))
-        let y = max(limits.minY,anchor.minY-height-5)
-        let view = ItemTipView(title:title,time:time,width:width,arrowOffset:min(width/2-12,max(-width/2+12,anchor.midX-(x+width/2))))
+        let below = anchor.minY - height - 5
+        let above = below < limits.minY && limits.maxY - anchor.maxY > anchor.minY - limits.minY
+        let y = min(limits.maxY - height, max(limits.minY, above ? anchor.maxY + 5 : below))
+        let arrowOffset = min(width / 2 - 12, max(-width / 2 + 12, anchor.midX - x - width / 2))
+        let view = ItemTipView(title: title, time: time, width: width, arrowOffset: arrowOffset, above: above)
         if panel == nil {
             let next = NSPanel(contentRect:.zero,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-            next.title = "项目提示"; next.isOpaque = false; next.backgroundColor = .clear; next.hasShadow = true; next.level = NSWindow.Level(rawValue:NSWindow.Level.floating.rawValue+1)
-            next.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]; next.hidesOnDeactivate = false; next.ignoresMouseEvents = true
+            next.title = "项目提示"; next.isOpaque = false; next.backgroundColor = .clear; next.hasShadow = true; next.level = NSWindow.Level(rawValue:WidgetPanel.overlayLevel.rawValue + 1)
+            next.collectionBehavior = WidgetPanel.overlayBehavior; next.hidesOnDeactivate = false; next.ignoresMouseEvents = true
             panel = next
         }
         panel?.contentView = NSHostingView(rootView:view)

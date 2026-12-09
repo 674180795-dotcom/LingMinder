@@ -14,6 +14,9 @@ if [[ ! -f "$TASK_ROOT/Resources/StatusIcon.png" || "$TASK_ROOT/Resources/IconAr
   iconutil -c icns "$TASK_ICON_ROOT/LingMinder.iconset" -o "$TASK_ROOT/Resources/LingMinder.icns"
 fi
 xcrun swiftc -sdk "$SDK" -target arm64-apple-macos14.0 -swift-version 5 -module-cache-path /private/tmp/lingminder-swift-cache -O "$TASK_ROOT"/Sources/*.swift -o "$APP/Contents/MacOS/LingMinder" -lsqlite3
+xcrun swiftc -sdk "$SDK" -target arm64-apple-macos14.0 -swift-version 5 -module-cache-path /private/tmp/lingminder-swift-cache -O \
+  "$TASK_ROOT/Sources/Core.swift" "$TASK_ROOT/Sources/CLIProtocol.swift" "$TASK_ROOT/Sources/CLISocket.swift" "$TASK_ROOT/CLI/main.swift" \
+  -o "$APP/Contents/MacOS/lingminder-cli" -lsqlite3
 cp -R "$TASK_ROOT/Resources/" "$APP/Contents/Resources/"
 if [[ ! -f "$TASK_ROOT/Resources/notification.caf" ]]; then
   /usr/bin/afconvert -f caff -d LEI16 "$TASK_ROOT/Resources/Audio/notification.mp3" "$TASK_ROOT/Resources/notification.caf"
@@ -27,11 +30,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>灵提醒</string>
 <key>CFBundleDisplayName</key><string>灵提醒</string>
 <key>CFBundleExecutable</key><string>LingMinder</string>
-<key>CFBundleVersion</key><string>8</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>11</string>
+<key>CFBundleShortVersionString</key><string>0.4.1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>LingMinder</string>
 <key>NSRemindersUsageDescription</key><string>仅同步你在灵提醒中创建的提醒与任务。</string>

@@ -82,6 +82,37 @@ import Foundation
         check(abs(normalized.x*(screen.width-logical.width)+screen.minX-logical.minX)<0.001 && abs(normalized.y*(screen.height-logical.height)+screen.minY-logical.minY)<0.001,"saved visible coordinates round trip without animation padding")
         let edge = WidgetCanvas.clampedOrigin(NSPoint(x:1400,y:900),size:logical.size,within:screen)
         check(edge == NSPoint(x:945,y:732),"visible content stays within screen edges")
+        let external = NSRect(x: -1440, y: 120, width: 1440, height: 900)
+        let visible = NSRect(x: -1370, y: 120, width: 1370, height: 900)
+        let usable = WidgetPlacement.usableFrame(frame: external, visible: visible,
+                                                  safe: NSEdgeInsets(top: 35, left: 0, bottom: 0, right: 0))
+        check(usable.minX == visible.minX && usable.maxY == 985, "menu, notch and side Dock are respected on offset display")
+        for scale: CGFloat in [0.75, 1.4] {
+            let size = NSSize(width: 355 * scale, height: WidgetPlacement.canvasHeight * scale)
+            let placement = WidgetPlacement(usable: usable, logicalSize: size, scale: scale, hasRings: true)
+            let high = placement.clamp(NSPoint(x: -3000, y: 3000))
+            let low = placement.clamp(NSPoint(x: 3000, y: -3000))
+            let inset = (size.height - WidgetPlacement.ringsHeight * scale) / 2
+            check(abs(high.y + size.height - inset - usable.maxY) < 0.01, "top clamps visible rings, not canvas at \(scale)")
+            check(abs(low.y + inset - usable.minY) < 0.01, "bottom clamps visible rings at \(scale)")
+            check(abs(high.x + 18 * scale - usable.minX) < 0.01 && abs(low.x + size.width - 18 * scale - usable.maxX) < 0.01, "left and right clamp painted row at \(scale)")
+            let restored = placement.restore(placement.normalize(NSRect(origin: high, size: size)))
+            check(abs(restored.x - high.x) < 0.01 && abs(restored.y - high.y) < 0.01, "edge position survives save and restore at \(scale)")
+            let old = placement.restore(NSPoint(x: 0.5, y: 1), legacyFrame: usable)
+            check(abs(old.y - (usable.maxY - size.height)) < 0.01, "legacy top custom point retains its previous position")
+        }
+        for scale: CGFloat in [0.8,1,1.4] {
+            let entry = WidgetHitRegion(rect:NSRect(x:100,y:200,width:40*scale,height:34*scale),radius:15*scale)
+            let bar = WidgetHitRegion(rect:NSRect(x:149*scale,y:200,width:126*scale,height:34*scale),radius:17*scale)
+            check(entry.contains(NSPoint(x:100+20*scale,y:200+17*scale)),"visible entry accepts clicks at scale \(scale)")
+            check(!entry.contains(NSPoint(x:100+20*scale,y:200+60*scale)),"close button above entry passes through at scale \(scale)")
+            check(!entry.contains(NSPoint(x:100+scale,y:200+scale)),"transparent rounded corner passes through at scale \(scale)")
+            check(!bar.contains(NSPoint(x:149*scale-4*scale,y:200+17*scale)),"gap before creation bar passes through at scale \(scale)")
+        }
+        let clippedRing = WidgetHitRegion(rect:NSRect(x:100,y:200,width:34,height:34),radius:17,clip:NSRect(x:100,y:200,width:17,height:44))
+        check(clippedRing.contains(NSPoint(x:110,y:217)) && !clippedRing.contains(NSPoint(x:125,y:217)),"scrolled ring overflow cannot intercept adjacent controls")
+        let stretched = WidgetHitRegion(rect:NSRect(x:100,y:200,width:400,height:34),radius:17,tension:10)
+        check(!stretched.contains(NSPoint(x:300,y:202)) && stretched.contains(NSPoint(x:300,y:217)),"pull shape excludes transparent curved edge and retains its body")
         print("\(checks) checks passed")
     }
 }

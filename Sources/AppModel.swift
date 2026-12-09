@@ -16,6 +16,7 @@ final class AppModel: ObservableObject {
     @Published var widgetMenuOpen = false
     @Published var settingsOpen = false
     var proximityChanged: ((Bool)->Void)?
+    var widgetRevealUntil = Date.distantPast
     var showWidget: (() -> Void)?
     var configurationChanged: (() -> Void)?
     var present: ((ReminderItem, Bool) -> Void)?
@@ -68,26 +69,39 @@ final class AppModel: ObservableObject {
     }
     var active: [ReminderItem] { items.filter(\.isActive).sorted { $0.deadline < $1.deadline } }
     func text(_ chinese: String, _ english: String) -> String { preferences.text(chinese, english) }
-    private func perform(_ work: () throws -> Void) { do { try work(); refresh() } catch { self.error = error.localizedDescription } }
+    private func reportErrors(_ work: () throws -> Void) { do { try work() } catch { self.error = error.localizedDescription } }
+    private func perform(_ work: () throws -> Void) { reportErrors { try work(); refresh() } }
     func refresh() {
         items = core.items
         audio.reconcile(running: active.contains { $0.state == .running }, configuration: preferences.config)
     }
     func create(kind: ItemKind, title: String, text: String) {
-        perform {
-            let minutes = try TimeInput.minutes(text, now: Date())
-            let item = try core.create(kind: kind, title: title, minutes: minutes)
-            audio.effect("funky"); schedule(item); sync(item); draftOpen = false
+        reportErrors {
+            _ = try createItem(kind: kind, title: title, text: text)
+            draftOpen = false
         }
     }
-    func extend(_ id: UUID, _ minutes: Double) {
-        perform { if let old = items.first(where: { $0.id == id }) { notifications.remove(old) }; let item = try core.extend(id, minutes: minutes); pending = pending.filter { !$0.hasPrefix(id.uuidString) }; dismissAlert?(id); schedule(item); sync(item) }
+    func createItem(kind: ItemKind, title: String, text: String) throws -> ReminderItem {
+        let minutes = try TimeInput.minutes(text, now: core.now())
+        let item = try core.create(kind: kind, title: title, minutes: minutes)
+        audio.effect("funky"); schedule(item); sync(item); refresh()
+        return item
     }
-    func snooze(_ id: UUID, _ minutes: Double) {
-        perform { if let old = items.first(where: { $0.id == id }) { notifications.remove(old) }; let item = try core.snooze(id, minutes: minutes); pending = pending.filter { !$0.hasPrefix(id.uuidString) }; dismissAlert?(id); schedule(item); sync(item) }
+    func extend(_ id: UUID, _ minutes: Double) { reportErrors { _ = try reschedule(id, minutes: minutes, snooze: false) } }
+    func snooze(_ id: UUID, _ minutes: Double) { reportErrors { _ = try reschedule(id, minutes: minutes, snooze: true) } }
+    func reschedule(_ id: UUID, minutes: Double, snooze: Bool) throws -> ReminderItem {
+        let old = core.items.first { $0.id == id }
+        let item = try snooze ? core.snooze(id, minutes: minutes) : core.extend(id, minutes: minutes)
+        if let old { notifications.remove(old) }
+        pending = pending.filter { !$0.hasPrefix(id.uuidString) }
+        dismissAlert?(id); schedule(item); sync(item); refresh()
+        return item
     }
-    func finish(_ id: UUID, cancelled: Bool = false) {
-        perform { let item = try core.finish(id, cancelled: cancelled); notifications.remove(item); dismissAlert?(id); sync(item); audio.effect("pong") }
+    func finish(_ id: UUID, cancelled: Bool = false) { reportErrors { _ = try finishItem(id, cancelled: cancelled) } }
+    func finishItem(_ id: UUID, cancelled: Bool) throws -> ReminderItem {
+        let item = try core.finish(id, cancelled: cancelled)
+        notifications.remove(item); dismissAlert?(id); sync(item); audio.effect("pong"); refresh()
+        return item
     }
     func dismissItem(_ id: UUID) {
         perform { let item = try core.dismiss(id); notifications.remove(item); dismissAlert?(id); sync(item) }

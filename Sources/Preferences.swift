@@ -13,13 +13,15 @@ struct HotKey: Codable, Equatable {
 struct Configuration: Codable {
     var language = "zh-Hans"
     var alwaysVisible = true
-    var hideFullscreen = true
+    var hideFullscreen = false
+    var fullscreenVisibilityVersion: Int?
     var animateTray = false
     var position = "bottom"
     var displayID: UInt32 = 0
     var scale: Double = 1
     var customX: Double = 0.7
     var customY: Double = 0.8
+    var customPlacementVersion: Int?
     var audioHaptic = true
     var notificationStyle = "blur"
     var customSound = true
@@ -42,8 +44,20 @@ final class Preferences: ObservableObject {
     } }
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults ?? ProcessInfo.processInfo.environment["LINGMINDER_PREFERENCES_SUITE"].flatMap { UserDefaults(suiteName:$0) } ?? (widgetUITestProfile ? UserDefaults(suiteName:"local.ling99.LingMinder.ui024")! : .standard)
-        if let data = self.defaults.data(forKey: "configuration.v1"), let saved = try? JSONDecoder().decode(Configuration.self, from: data) { config = saved }
-        else { config = Configuration(); if widgetUITestProfile { config.onboardingDone = true; config.audioHaptic = false } }
+        let key = "configuration.v1"
+        if let data = self.defaults.data(forKey: key), var saved = try? JSONDecoder().decode(Configuration.self, from: data) {
+            if saved.fullscreenVisibilityVersion == nil {
+                saved.hideFullscreen = false
+                saved.fullscreenVisibilityVersion = 1
+                if let updated = try? JSONEncoder().encode(saved) { self.defaults.set(updated, forKey: key) }
+            }
+            config = saved
+        } else {
+            var fresh = Configuration()
+            fresh.fullscreenVisibilityVersion = 1
+            if widgetUITestProfile { fresh.onboardingDone = true; fresh.audioHaptic = false }
+            config = fresh
+        }
     }
     func text(_ chinese: String, _ english: String) -> String { config.language == "en" ? english : chinese }
 }
