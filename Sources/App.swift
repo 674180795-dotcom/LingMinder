@@ -63,7 +63,7 @@ struct DueView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var model: AppModel!
     var panel: WidgetPanel!
-    var status: NSStatusItem!
+    var status: NSStatusItem?
     lazy var statusArtwork: NSImage? = {
         guard let url = Bundle.main.url(forResource:"StatusIcon",withExtension:"png"), let image = NSImage(contentsOf:url) else { return nil }
         image.size = NSSize(width:18,height:18); image.isTemplate = true
@@ -84,6 +84,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let tooltip = ItemTooltip()
     var pullAnchor: CGFloat?
     private var spaceRefresh: DispatchWorkItem?
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Keep the bundle discoverable as an installed app while its process
+        // runs as a floating utility without a Dock tile.
+        NSApp.setActivationPolicy(.accessory)
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let cliLaunch = ProcessInfo.processInfo.arguments.contains("--cli-launched")
         if let bundleID = Bundle.main.bundleIdentifier {
@@ -109,19 +114,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let url = Bundle.main.url(forResource:"IconArtwork",withExtension:"png"), let image = NSImage(contentsOf:url) { NSApp.applicationIconImage = image }
         panel = WidgetPanel(contentRect:NSRect(x:0,y:0,width:100,height:118),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         panel.canvas = canvas
-        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false; panel.level = WidgetPanel.overlayLevel
+        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
         panel.collectionBehavior = WidgetPanel.overlayBehavior; panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = false; panel.delegate = self
         panel.acceptsMouseMovedEvents = true
         panel.isFloatingPanel = true; panel.becomesKeyOnlyIfNeeded = true
+        panel.level = WidgetPanel.overlayLevel
         model.acquireKeyboardFocus = { [weak self] in self?.focusWidget() }
         canvas.changed = { [weak self] in self?.resize() }
         panel.contentView = NSHostingView(rootView:ScaledWidget(model:model,preferences:model.preferences,canvas:canvas))
-        status = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
-        if let button = status.button { button.target = self; button.action = #selector(statusClicked); button.sendAction(on:[.leftMouseUp,.rightMouseUp]) }
+        syncStatusItem()
         model.proximityChanged = { [weak self] near in guard let self, !self.model.preferences.config.alwaysVisible else { return }; self.temporary = near; self.visibility() }
         model.showWidget = { [weak self] in self?.reveal() }
-        model.configurationChanged = { [weak self] in guard self?.moving == false else { return }; self?.pullAnchor = nil; self?.lastVisibility = .distantPast; self?.position(); self?.updateTray() }
+        model.configurationChanged = { [weak self] in guard self?.moving == false else { return }; self?.pullAnchor = nil; self?.lastVisibility = .distantPast; self?.position(); self?.syncStatusItem() }
         model.present = { [weak self] item, preview in self?.enqueue(item,preview:preview) }
         model.dismissAlert = { [weak self] id in self?.dismiss(id) }
         model.hoverItem = { [weak self] item, rect in
@@ -159,7 +164,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let model = self?.model else { throw CLIFailure(.appUnavailable, "LingMinder is closing.") }
             return try command.run(on: model)
         }
-        if !cliLaunch && !model.preferences.config.onboardingDone { openOnboarding() }
         if ProcessInfo.processInfo.arguments.contains("--smoke-test") { DispatchQueue.main.asyncAfter(deadline:.now()+2) { self.openSettings() } }
     }
     func applicationWillTerminate(_ notification: Notification) { cliServer = nil; model?.audio.stopAll() }
@@ -272,6 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: refresh)
     }
     @objc func statusClicked() {
+        guard let status else { return }
         if NSApp.currentEvent?.type == .rightMouseUp { status.menu = menu(); status.button?.performClick(nil); status.menu = nil }
         else { if panel.isVisible && !model.preferences.config.alwaysVisible && !model.settingsOpen { temporary = false; model.widgetRevealUntil = .distantPast; visibility(force: true) } else { reveal(); model.draftOpen.toggle() } }
     }
@@ -279,6 +284,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let menu = NSMenu()
         for (title,selector) in [(model.text("新提醒", "New Reminder"),#selector(newReminder)),(model.text("历史", "History"),#selector(openHistory)),(model.text("设置", "Settings"),#selector(openSettings)),(model.text("使用引导", "Onboarding"),#selector(openOnboarding)),(model.text("取消最近创建的提醒", "Cancel Last Reminder"),#selector(cancelLast))] { let item = NSMenuItem(title:title,action:selector,keyEquivalent:""); item.target = self; menu.addItem(item) }
         menu.addItem(.separator()); let quit = NSMenuItem(title:model.text("退出灵提醒", "Quit LingMinder"),action:#selector(quit),keyEquivalent:"q"); quit.target = self; menu.addItem(quit); return menu
+    }
+    private func syncStatusItem() {
+        if model.preferences.config.showsStatusItem == true {
+            if status == nil {
+                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                item.button?.target = self
+                item.button?.action = #selector(statusClicked)
+                item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+                status = item
+            }
+            updateTray()
+        } else if let status {
+            NSStatusBar.system.removeStatusItem(status)
+            self.status = nil
+        }
     }
     func updateTray() {
         guard let button = status?.button else { return }

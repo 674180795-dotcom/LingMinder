@@ -15,6 +15,7 @@ struct Configuration: Codable {
     var alwaysVisible = true
     var hideFullscreen = false
     var fullscreenVisibilityVersion: Int?
+    var showsStatusItem: Bool?
     var animateTray = false
     var position = "bottom"
     var displayID: UInt32 = 0

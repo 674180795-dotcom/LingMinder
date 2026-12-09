@@ -108,7 +108,12 @@ struct SettingsView: View {
                 toggle("与 Apple 提醒事项同步","Sync with Apple Reminders",$prefs.config.syncReminders)
             }
             SettingsSection(title:model.text("体验与语言","EXPERIENCE & LANGUAGE")) {
-                toggle("菜单栏图标动画","Animate menu bar icon",$prefs.config.animateTray)
+                toggle("显示菜单栏图标", "Show menu bar icon",
+                       Binding(get: { prefs.config.showsStatusItem == true },
+                               set: { prefs.config.showsStatusItem = $0 }))
+                if prefs.config.showsStatusItem == true {
+                    toggle("菜单栏图标动画","Animate menu bar icon",$prefs.config.animateTray)
+                }
                 toggle("音效与触感","Audio & haptics",$prefs.config.audioHaptic)
                 Divider()
                 Picker("Language / 语言",selection:$prefs.config.language) { Text("简体中文").tag("zh-Hans"); Text("English").tag("en") }

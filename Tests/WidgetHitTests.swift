@@ -25,10 +25,13 @@ final class HitFixture: NSObject, NSApplicationDelegate {
     var keyMonitor: Any?
     let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["LINGMINDER_WIDGET_QA_ROOT"] ?? "/private/tmp/LingMinder-hit-qa")
     let suite = "local.ling99.LingMinder.hit-qa.preferences"
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        delegate.applicationWillFinishLaunching(notification)
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let defaults = UserDefaults(suiteName:suite)!
         defaults.removePersistentDomain(forName:suite)
-        var config = Configuration(); config.onboardingDone = true; config.audioHaptic = false
+        var config = Configuration(); config.onboardingDone = false; config.audioHaptic = false
         config.hideFullscreen = true
         defaults.set(try! JSONEncoder().encode(config),forKey:"configuration.v1")
         delegate.applicationDidFinishLaunching(notification)
@@ -179,7 +182,14 @@ final class HitFixture: NSObject, NSApplicationDelegate {
         HitPointer.location = .zero
         await settle(1)
         check("idle plus stays visible in always-on mode", interaction?.entryVisible == true, true)
-        check("normal application activation policy", NSApp.activationPolicy() == .regular, true)
+        check("utility activation policy keeps the Dock clear", NSApp.activationPolicy() == .accessory, true)
+        check("first launch opens no onboarding window", delegate.windows["onboarding"] == nil, true)
+        check("default launch creates no menu bar item", delegate.status == nil, true)
+        delegate.model.preferences.config.showsStatusItem = true
+        check("menu bar item can be enabled in settings", delegate.status != nil, true)
+        delegate.model.preferences.config.showsStatusItem = false
+        check("disabling menu bar icon removes the item", delegate.status == nil, true)
+        check("native floating panel keeps its overlay level", delegate.panel.level == WidgetPanel.overlayLevel, true)
         delegate.model.preferences.config.alwaysVisible = false
         await settle(1.8)
         check("widget can be hidden when always-on is off", delegate.panel.isVisible, false)
